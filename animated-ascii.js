@@ -12,13 +12,13 @@
   "use strict";
 
   // ---------- Settings you can tweak ----------
-  // Light → dense. Plain keyboard characters, sorted by how much "ink" they use.
-  const RAMP = "  .:-~=+*?!7%8@0";   // a space means "leave this spot black"
-  const BG_RAMP = " .,:;~-";           // characters for the drifting backdrop
-  const SCRAMBLE = "!<>-_\\/[]{}=+*^?#%@$&01";
+  // Binary digits (0 -> 1) and scramble characters.
+  const RAMP = "01";
+  const BG_RAMP = "01";                 // binary digits for the drifting backdrop
+  const SCRAMBLE = "01";
   const FONT = "'Courier New', ui-monospace, Menlo, monospace";
   const CHAR_ASPECT = 0.6;             // monospace glyph width ÷ height
-  const CHAR_SIZE = 9.5;               // character height in px: smaller = more detail
+  const CHAR_SIZE = 3.2;               // character height in px: smaller = more detail
   const REVEAL_SECONDS = 3.4;
   const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -37,6 +37,7 @@
   let mouseRadius = 180;
   let grain = null;
   let startTime = performance.now();
+  let lastFrameTime = startTime;
   let debug = false;
 
   // Mouse: raw position, a smoothed position that glides after it, and a 0..1
@@ -44,9 +45,15 @@
   const mouse = { x: 0, y: 0, sx: 0, sy: 0, active: false, presence: 0 };
   const gaze = { x: 0, y: 0 };
   const ripples = [];
-  const dust = Array.from({ length: 90 }, () => ({
-    x: Math.random(), y: Math.random(), s: 0.2 + Math.random() * 0.8, p: Math.random() * 6.28,
+  const stars = Array.from({ length: 240 }, () => ({
+    x: Math.random(),
+    y: Math.random(),
+    r: 0.4 + Math.pow(Math.random(), 2.2) * 2.0,
+    phase: Math.random() * 6.283,
+    speed: 0.8 + Math.random() * 2.2,
+    tint: Math.random() < 0.22 ? "#cfe4ff" : Math.random() < 0.15 ? "#ffe9b8" : "#ffffff",
   }));
+  const shootingStars = { list: [], nextAt: 0.4 };
 
   // ---------- Helpers ----------
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -80,14 +87,17 @@
     // The scene fills the whole window: no bars or frame, the backdrop runs edge to edge.
     stage = { x: 0, y: 0, w: W, h: H };
 
-    // Portrait fills the frame height and runs off the bottom edge, like a film close-up.
+    // Fit the portrait cleanly centered in the viewport above the bottom Open Letter button.
     const imgAspect = image.width / image.height;
-    const portraitH = W >= H ? stage.h * (imgAspect > 1 ? 1.0 : 1.1) : Math.min(stage.h * 0.9, (stage.w * 0.96) / imgAspect);
-    rows = clamp(Math.round(portraitH / CHAR_SIZE), 40, 130);   // chunky but detailed characters
-    cols = Math.round((rows * imgAspect) / CHAR_ASPECT);
+    const bottomGap = clamp(stage.h * 0.09, 64, 84);
+    const availW = stage.w * 0.94;
+    const availH = Math.max(120, stage.h - Math.max(12, stage.h * 0.03) - bottomGap);
+    const portraitH = Math.min(availH, availW / imgAspect);
+    rows = clamp(Math.round(portraitH / CHAR_SIZE), 30, 450);   // high-detail binary digits
+    cols = Math.max(20, Math.round((rows * imgAspect) / CHAR_ASPECT));
     cellH = portraitH / rows; cellW = cellH * CHAR_ASPECT;
     offsetX = stage.x + (stage.w - cols * cellW) / 2;
-    offsetY = W >= H ? stage.y + stage.h * 0.04 : stage.y + (stage.h - rows * cellH) / 2;
+    offsetY = stage.y + Math.max(12, stage.h * 0.03) + (availH - rows * cellH) / 2;
     mouseRadius = Math.max(100, stage.h * 0.16);
 
     // Shrink the photo to one pixel per character and read the pixels.
@@ -235,15 +245,30 @@
         if (j >= 0 && dist[j] > d) { dist[j] = d; queue.push(j); }
       }
     }
+    const kept = [];
     for (const k of cells) {
       const f = smooth(0, FEATHER, dist[k.r * cols + k.c]);
-      k.fade = f;
+      const nx = k.c / cols, ny = k.r / rows;
+      // Tapered oval centered on the subject so corners/room background dissolve into the sky.
+      const rx = 0.29 + 0.22 * smooth(0.12, 0.78, ny);
+      const ry = 0.50;
+      const wobble = (hash(Math.floor(k.c / 3), Math.floor(k.r / 3), 11) - 0.5) * 0.06;
+      const ovalDist = Math.hypot((nx - face.x) / rx, (ny - 0.50) / ry) + wobble;
+      const skyMask = 1 - smooth(0.58, 1.02, ovalDist);
+      k.fade = f * skyMask;
+
+      if (k.fade < 0.04 || (k.fade < 0.42 && hash(k.c, k.r, 13) > k.fade * 2.3)) {
+        grid[k.r][k.c] = null;
+        continue;
+      }
       if (k.hair) {
-        const loose = f < 0.9;
+        const loose = k.fade < 0.9;
         const active = hash(k.strand, 4) > 0.75 || (loose && hash(k.strand, 5) > 0.4);
         k.sAmp = active ? (0.6 + hash(k.strand, 3) * 0.9) * (0.3 + 0.7 * k.windSide) : 0.08;
       }
+      kept.push(k);
     }
+    cells = kept;
 
     addFlyaways();
     applyTheme();
@@ -252,8 +277,7 @@
 
   // Flyaway hairs: thin strands that reach out over the photo's white background.
   // They are only a pixel or two wide, so we look at the photo in finer detail (4×4 samples
-  // per character), measure how much of each background spot is covered by dark hair, and
-  // work out which way the strand runs so it can be drawn as - / | \ .
+  // per character) and measure how much of each background spot is covered by dark hair.
   function addFlyaways() {
     const SUB = 4, w = cols * SUB, h = rows * SUB;
     const hi = document.createElement("canvas");
@@ -284,22 +308,7 @@
         }
         const cover = n / (SUB * SUB);
         if (cover < 0.06 || cover > 0.55) continue;   // thin strands only, not solid hair
-        // Direction of the strand: spread of dark samples in a 3×3-character window.
-        let m = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-        for (let y = (r - 1) * SUB; y < (r + 2) * SUB; y++) for (let x = (c - 1) * SUB; x < (c + 2) * SUB; x++) {
-          if (x < 0 || y < 0 || x >= w || y >= h || !dark[y * w + x]) continue;
-          const X = x * CHAR_ASPECT, Y = y;   // undo the narrow character shape
-          m++; sx += X; sy += Y; sxx += X * X; syy += Y * Y; sxy += X * Y;
-        }
-        const mx = sx / m, my = sy / m;
-        const cxx = sxx / m - mx * mx, cyy = syy / m - my * my, cxy = sxy / m - mx * my;
-        const angle = 0.5 * Math.atan2(2 * cxy, cxx - cyy);           // strand direction
-        const spread = Math.sqrt((cxx - cyy) ** 2 + 4 * cxy * cxy) / (cxx + cyy + 1e-6);
-        let ch = "~";
-        if (spread > 0.35) {
-          const a = ((angle % Math.PI) + Math.PI) % Math.PI;          // 0..π, y points down
-          ch = a < Math.PI / 8 || a > (7 * Math.PI) / 8 ? "-" : a < (3 * Math.PI) / 8 ? "\\" : a < (5 * Math.PI) / 8 ? "|" : "/";
-        }
+        const ch = cover > 0.3 ? "1" : "0";
         const strand = Math.floor((c + Math.sin(r * 0.08) * 2.5) / 1.5);
         cells.push({
           c, r, R: R / n, G: G / n, B: B / n, lum: 0.3, wisp: ch,
@@ -326,12 +335,13 @@
       cell.ink = ink;
       cell.ch = cell.wisp || RAMP[clamp(Math.round(ink * (RAMP.length - 1)), 0, RAMP.length - 1)];
 
-      // Colour: the photo's own colour, a little more saturated, at the brightness of the tone.
-      const grey = (R + G + B) / 3, sat = 1.35;
-      let r = grey + (R - grey) * sat, g = grey + (G - grey) * sat, b = grey + (B - grey) * sat;
-      const m = Math.max(r, g, b, 1);
-      const value = theme === "dark" ? 120 + ink * 135 : 110 - ink * 100;
-      r = clamp((r / m) * value, 0, 255) | 0; g = clamp((g / m) * value, 0, 255) | 0; b = clamp((b / m) * value, 0, 255) | 0;
+      // Exact pixel colour from the sampled photo with uniform brightness boost
+      // to compensate for the dark gaps between binary digits.
+      const BRIGHTNESS = 2.35;
+      const BRIGHTNESS = 3.5;
+      const r = clamp(Math.round(R * BRIGHTNESS), 0, 255);
+      const g = clamp(Math.round(G * BRIGHTNESS), 0, 255);
+      const b = clamp(Math.round(B * BRIGHTNESS), 0, 255);
       cell.color = `rgb(${r},${g},${b})`;
     }
     // Film grain texture, made once.
@@ -381,6 +391,8 @@
     requestAnimationFrame(frame);
     const W = window.innerWidth, H = window.innerHeight;
     const t = (now - startTime) / 1000;
+    const dt = Math.min((now - lastFrameTime) / 1000, 0.05);
+    lastFrameTime = now;
     const motion = calib && !calib.done ? 0 : reduceMotion ? 0.2 : 1;   // hold still during set-up
     const dark = theme === "dark";
     const S = stage;
@@ -398,28 +410,17 @@
     mouse.sy += (mouse.y - mouse.sy) * 0.14;
     mouse.presence += ((mouse.active ? 1 : 0) - mouse.presence) * 0.06;
 
-    drawBackdrop(t, motion, dark);
+    drawNightSky(t, dt, motion, dark);
 
-    // Camera: starts close on the eyes and pulls back during the reveal,
-    // then keeps a slow drift and gentle push-in.
-    const face = settings.face || { x: 0.5, y: 0.35 };
-    const eyeY = eyes.length ? eyes[0].cy / rows : face.y;
-    const intro = easeOut(t / (REVEAL_SECONDS + 1.6));
-    const fx = offsetX + face.x * cols * cellW;
-    const fy = offsetY + (eyeY + (face.y - eyeY) * intro) * rows * cellH;
-    const zoom = (1 + (1 - intro) * 0.9 * motion) *
-                 (1 + motion * 0.05 * smooth(REVEAL_SECONDS, REVEAL_SECONDS + 5, t) * (0.5 - 0.5 * Math.cos(t * 0.14)));
-    const driftX = Math.sin(t * 0.21) * 8 * motion, driftY = Math.cos(t * 0.17) * 5 * motion;
-    const breathe = Math.sin(t * 1.25) * motion;  // ~12 breaths a minute
-    ctx.save();
-    ctx.translate(fx + driftX, fy + driftY);
-    ctx.scale(zoom, zoom);
-    ctx.translate(-fx, -fy);
+    if (window.SHOW_PORTRAIT === false) {
+      drawLens(t, dark);
+      ctx.restore();
+      return;
+    }
 
-    // Screen → portrait space (so the cursor lines up even while zoomed).
-    const toWorld = (sx, sy) => [(sx - fx - driftX) / zoom + fx, (sy - fy - driftY) / zoom + fy];
-    const [mx, my] = toWorld(mouse.sx, mouse.sy);
-    const R = mouseRadius / zoom, pres = mouse.presence;
+    // Keep the portrait fixed in place (no camera zoom or drift).
+    const [mx, my] = [mouse.sx, mouse.sy];
+    const R = mouseRadius, pres = mouse.presence;
 
     // Soft spotlight under the cursor.
     if (pres > 0.01) {
@@ -430,24 +431,9 @@
       ctx.fillRect(mx - R * 1.3, my - R * 1.3, R * 2.6, R * 2.6);
     }
 
-    // Eyes follow the cursor (or wander when idle).
-    const eyeMidX = offsetX + (eyes.length ? eyes.reduce((s, e) => s + e.cx, 0) / eyes.length : 0) * cellW;
-    const eyeMidY = offsetY + (eyes.length ? eyes[0].cy : 0) * cellH;
-    const wanderX = Math.sin(t * 0.4) * 0.4, wanderY = Math.sin(t * 0.3) * 0.2;
-    const targetX = wanderX + (clamp((mx - eyeMidX) / 300, -1, 1) - wanderX) * pres;
-    const targetY = wanderY + (clamp((my - eyeMidY) / 300, -1, 1) - wanderY) * pres;
-    gaze.x += (targetX - gaze.x) * 0.08; gaze.y += (targetY - gaze.y) * 0.08;
-    const blink = blinkAmount(t);
-    const wind = settings.wind || { x: 1, y: 0 };
-    const chestX = offsetX + cols * cellW * 0.5;
-
-    for (let i = ripples.length - 1; i >= 0; i--) if (t - ripples[i].t > 2.5) ripples.splice(i, 1);
-    const rippleWorld = ripples.map((rp) => { const [x, y] = toWorld(rp.x, rp.y); return { x, y, age: t - rp.t }; });
-
-    ctx.font = `bold ${cellH * 1.1}px ${FONT}`;
+    ctx.font = `bold ${cellH * 1.25}px ${FONT}`;
     ctx.textBaseline = "top";
     let lastStyle = "";
-    const glowing = [];   // characters to re-draw with a light overlay
 
     for (const cell of cells) {
       // Reveal: characters scramble, then settle into place.
@@ -459,91 +445,14 @@
         ch = SCRAMBLE[(Math.floor(t * 30 + cell.seed * 100)) % SCRAMBLE.length];
       }
 
-      let x = offsetX + cell.c * cellW;
-      let y = offsetY + cell.r * cellH;
-      let glow = 0;
-
-      // Shoulders rise and fall a little with each breath.
-      // Breathing moves the whole lower body: the chest rises, widens slightly and settles,
-      // and the shoulders sway a touch from side to side.
-      const lower = smooth(0.45, 1, cell.body);
-      y -= breathe * 3.2 * lower;
-      x += (x - chestX) * 0.006 * breathe * lower + Math.sin(t * 0.55) * 1.6 * lower * motion;
-
-      // Hair sways like it is caught in a soft breeze.
-      // Hair: gusts push the strands that catch the wind in the wind's direction,
-      // then they settle back. The push grows toward the tips.
-      if (cell.hair) {
-        const w = cell.hair * motion * cell.sAmp;
-        const sp = cell.sSpeed, ph = cell.sPhase;
-        const gust = Math.pow(0.5 + 0.5 * Math.sin(t * sp + ph - cell.r * 0.09), 2);   // 0..1
-        const flutter = Math.sin(t * sp * 3.1 + cell.r * 0.35 + ph * 2) * 0.25;
-        x += (wind.x * gust * 2.4 + flutter) * w * cellW;
-        y += (wind.y * gust * 2.4) * w * cellH * 0.6;
-      }
-
-      // Fingers: a dark gap between them, a brighter core, and a glint that runs
-      // from knuckle to fingertip, one finger after another.
-      if (cell.finger !== undefined && p >= 1) {
-        if (cell.crease) { ch = ":"; alpha *= 0.5; }
-        else {
-          if (cell.core) ch = "@";
-          const wave = (t * 0.7 - cell.finger * 0.18) % 2.5;         // each finger a little later
-          const glint = 1 - Math.abs(wave * 1.6 - cell.along) * 4;      // bright spot sliding along
-          glow = Math.max(glow, cell.core ? 0.25 : 0.1, glint > 0 ? glint * 0.9 : 0);
-        }
-      }
-
-      // Eyes: move pupils toward the gaze, close the lids when blinking.
-      if (cell.eye && p >= 1) {
-        const src = grid[cell.r - Math.round(gaze.y)]?.[cell.c - Math.round(gaze.x * 2)];
-        if (src && src.eye && Math.abs(cell.eye.u) < 0.85) { ch = src.ch; color = src.color; }
-        const lidLine = -1 + 2.2 * blink;   // lid moves from top (-1) to bottom
-        if (cell.eye.v < lidLine - 0.35) { ch = cell.eye.lid.ch; color = cell.eye.lid.color; }
-        else if (cell.eye.v < lidLine + 0.35 && blink > 0.05) { ch = "-"; color = dark ? "#2a2a2a" : "#111"; }
-      }
-
-      // Cursor: soft water-like ripples that keep rolling outward from the pointer.
-      if (pres > 0.01) {
-        const dx = x - mx, dy = y - my, d2 = dx * dx + dy * dy;
-        if (d2 < R * R) {
-          const d = Math.sqrt(d2) || 1;
-          const f = Math.pow(1 - d2 / (R * R), 2) * pres;        // fades out toward the edge
-          const wave = Math.sin(d * 0.09 - t * 6);               // rings moving outward
-          const push = wave * f * 4.5 * motion;                  // small, subtle movement
-          x += (dx / d) * push; y += (dy / d) * push;
-          glow = Math.max(0, wave) * f * 0.6;                   // crests catch the light
-        }
-      }
-
-      // Click ripples: an expanding ring that lifts and lights the characters.
-      for (const rp of rippleWorld) {
-        const radius = rp.age * 420;
-        const rdx = x - rp.x, rdy = y - rp.y, rd = Math.hypot(rdx, rdy);
-        const band = 1 - Math.abs(rd - radius) / 50;
-        if (band > 0) {
-          const k = band * band * (1 - rp.age / 2.5);
-          x += (rdx / (rd || 1)) * k * 10; y += (rdy / (rd || 1)) * k * 10;
-          glow = Math.max(glow, k);
-        }
-      }
-
-      // Shimmer: a few random characters twinkle each moment.
-      if (p >= 1 && hash(cell.c, cell.r, Math.floor(t * 4)) > 0.996) glow = Math.max(glow, 0.6);
+      const x = offsetX + cell.c * cellW;
+      const y = offsetY + cell.r * cellH;
 
       if (ch === " ") continue;
       if (color + alpha !== lastStyle) {
         ctx.fillStyle = color; ctx.globalAlpha = alpha; lastStyle = color + alpha;
       }
       ctx.fillText(ch, x, y);
-      if (glow > 0.03) glowing.push(ch, x, y, glow * cell.fade);
-    }
-
-    // Light overlay for glowing characters: fades smoothly with the glow amount.
-    ctx.fillStyle = dark ? "#ffffff" : "#000000";
-    for (let i = 0; i < glowing.length; i += 4) {
-      ctx.globalAlpha = Math.min(1, glowing[i + 3] * 0.8);
-      ctx.fillText(glowing[i], glowing[i + 1], glowing[i + 2]);
     }
     ctx.globalAlpha = 1;
 
@@ -569,62 +478,129 @@
       }
       ctx.stroke();
     }
-    ctx.restore();
 
-    if (dark) drawBloom(W, H);
     drawLens(t, dark);
     ctx.restore();
   }
 
-  // Faint drifting ASCII "fog" behind the portrait, brighter inside a beam of light.
-  function drawBackdrop(t, motion, dark) {
+  // Beautiful night sky view behind the portrait: deep twilight gradient, soft Milky Way glow,
+  // glowing moon, twinkling starfield, and occasional shooting stars.
+  function drawNightSky(t, dt, motion, dark) {
     const S = stage;
-    ctx.font = `${bg.h * 0.95}px ${FONT}`;
-    ctx.textBaseline = "top";
-    ctx.fillStyle = dark ? "rgb(200,200,200)" : "rgb(90,90,90)";
-    const tm = t * motion;
+    if (!S.w || !S.h) return;
     const fade = smooth(0, 1.5, t);
-    for (let r = 0; r < bg.rows; r++) {
-      for (let c = 0; c < bg.cols; c++) {
-        if (bg.skip[r * bg.cols + c]) continue;
-        // Layered waves = cheap smooth noise.
-        const n = Math.sin(c * 0.09 + tm * 0.35) + Math.sin(r * 0.15 - tm * 0.25 + c * 0.03) +
-                  Math.sin((c + r) * 0.05 + tm * 0.2);
-        const v = (n + 3) / 6;                                   // 0..1
-        // Diagonal beam from the top-left corner.
-        const u = c / bg.cols, w = r / bg.rows;
-        const beam = Math.exp(-Math.pow((u - 0.15 - w * 0.55) * 4.2, 2)) * (1 - w * 0.5);
-        const level = v * (0.35 + beam * 0.9);
-        if (level < 0.26) continue;
-        ctx.globalAlpha = fade * clamp((level - 0.26) * (dark ? 0.9 : 0.6), 0, 0.45);
-        ctx.fillText(BG_RAMP[clamp(Math.floor(level * BG_RAMP.length), 1, BG_RAMP.length - 1)], S.x + c * bg.w, S.y + r * bg.h);
+    const dtm = dt * motion;
+
+    const skyGrad = ctx.createLinearGradient(S.x, S.y, S.x, S.y + S.h);
+    if (dark) {
+      skyGrad.addColorStop(0, "#010207");
+      skyGrad.addColorStop(0.5, "#040814");
+      skyGrad.addColorStop(1, "#081022");
+    } else {
+      skyGrad.addColorStop(0, "#dce6f5");
+      skyGrad.addColorStop(0.6, "#eaeff8");
+      skyGrad.addColorStop(1, "#f4f5f7");
+    }
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(S.x, S.y, S.w, S.h);
+
+    if (dark) {
+      // Subtle Milky Way / nebula glow across the sky.
+      const neb1 = ctx.createRadialGradient(S.x + S.w * 0.22, S.y + S.h * 0.35, 0, S.x + S.w * 0.22, S.y + S.h * 0.35, S.w * 0.48);
+      neb1.addColorStop(0, "rgba(70, 108, 200, 0.08)");
+      neb1.addColorStop(0.5, "rgba(110, 75, 185, 0.035)");
+      neb1.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = neb1;
+      ctx.fillRect(S.x, S.y, S.w, S.h);
+
+      const neb2 = ctx.createRadialGradient(S.x + S.w * 0.82, S.y + S.h * 0.42, 0, S.x + S.w * 0.82, S.y + S.h * 0.42, S.w * 0.42);
+      neb2.addColorStop(0, "rgba(55, 135, 195, 0.065)");
+      neb2.addColorStop(0.55, "rgba(95, 65, 170, 0.03)");
+      neb2.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = neb2;
+      ctx.fillRect(S.x, S.y, S.w, S.h);
+    }
+
+    const inPortrait = (px, py) => {
+      if (window.SHOW_PORTRAIT === false) return false;
+      const gc = Math.floor((px - offsetX) / cellW);
+      const gr = Math.floor((py - offsetY) / cellH);
+      return !!(grid[gr] && grid[gr][gc]);
+    };
+
+    // Twinkling stars.
+    for (const st of stars) {
+      const sx = S.x + st.x * S.w;
+      const sy = S.y + st.y * S.h;
+      if (inPortrait(sx, sy)) continue;
+      const twinkle = 0.45 + 0.55 * Math.sin(t * st.speed * motion + st.phase);
+      const alpha = fade * (dark ? 0.25 + 0.75 * twinkle : 0.12 + 0.22 * twinkle);
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = dark ? st.tint : "#4b648a";
+      ctx.beginPath();
+      ctx.arc(sx, sy, st.r, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (dark && st.r > 1.75 && twinkle > 0.72) {
+        const arm = st.r * 3.2 * twinkle;
+        ctx.strokeStyle = st.tint;
+        ctx.lineWidth = 0.8;
+        ctx.globalAlpha = alpha * 0.55;
+        ctx.beginPath();
+        ctx.moveTo(sx - arm, sy); ctx.lineTo(sx + arm, sy);
+        ctx.moveTo(sx, sy - arm); ctx.lineTo(sx, sy + arm);
+        ctx.stroke();
       }
     }
-    ctx.globalAlpha = 1;
 
-    // Floating dust motes.
-    ctx.fillStyle = dark ? "rgba(255,255,255,0.35)" : "rgba(0,0,0,0.2)";
-    for (const d of dust) {
-      const x = S.x + ((d.x + t * 0.004 * d.s) % 1) * S.w;
-      const y = S.y + ((d.y - t * 0.006 * d.s + 1) % 1) * S.h + Math.sin(t * 0.5 + d.p) * 8;
-      ctx.fillRect(x, y, d.s * 1.8, d.s * 1.8);
+    // Shooting stars gliding from the left side of the screen across the night sky.
+    if (shootingStars.nextAt - t > 4) shootingStars.nextAt = t + 0.4;
+    if (dark && motion > 0 && t >= shootingStars.nextAt && shootingStars.list.length < 4) {
+      const life = 1.0 + Math.random() * 0.6;
+      shootingStars.list.push({
+        x: S.x - 10 + Math.random() * S.w * 0.12,
+        y: S.y + S.h * (0.04 + Math.random() * 0.55),
+        vx: 420 + Math.random() * 260,
+        vy: 120 + Math.random() * 140,
+        life,
+        maxLife: life,
+      });
+      shootingStars.nextAt = t + 1.0 + Math.random() * 1.2;
     }
-  }
 
-  // Glow: a blurred copy of the frame added on top, so the white characters bloom
-  // like a bright screen. Done at low resolution so it stays fast.
-  const bloom = document.createElement("canvas");
-  const bctx = bloom.getContext("2d");
-  function drawBloom(W, H) {
-    const bw = Math.ceil(W / 3), bh = Math.ceil(H / 3);
-    if (bloom.width !== bw || bloom.height !== bh) { bloom.width = bw; bloom.height = bh; }
-    bctx.drawImage(canvas, 0, 0, bloom.width, bloom.height);
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = 0.6;
-    ctx.filter = "blur(5px)";
-    ctx.drawImage(bloom, 0, 0, W, H);
-    ctx.restore();
+    for (let i = shootingStars.list.length - 1; i >= 0; i--) {
+      const sh = shootingStars.list[i];
+      if (dtm > 0) {
+        sh.x += sh.vx * dtm;
+        sh.y += sh.vy * dtm;
+        sh.life -= dtm;
+      }
+      if (sh.life <= 0 || sh.x > S.x + S.w + 150) {
+        shootingStars.list.splice(i, 1);
+        continue;
+      }
+      if (inPortrait(sh.x, sh.y)) continue;
+      const a = clamp(sh.life / sh.maxLife, 0, 1) * fade;
+      const tailX = sh.x - sh.vx * 0.22;
+      const tailY = sh.y - sh.vy * 0.22;
+      const grad = ctx.createLinearGradient(sh.x, sh.y, tailX, tailY);
+      grad.addColorStop(0, `rgba(255, 255, 255, ${0.98 * a})`);
+      grad.addColorStop(0.4, `rgba(180, 215, 255, ${0.45 * a})`);
+      grad.addColorStop(1, "rgba(140, 190, 255, 0)");
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 2.2;
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.moveTo(sh.x, sh.y);
+      ctx.lineTo(tailX, tailY);
+      ctx.stroke();
+
+      ctx.fillStyle = `rgba(255, 255, 255, ${a})`;
+      ctx.beginPath();
+      ctx.arc(sh.x, sh.y, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
   }
 
   // Finishing touches over the whole frame: vignette, film grain, fade from black.
@@ -729,7 +705,7 @@
   document.addEventListener("pointerleave", () => { mouse.active = false; });
   window.addEventListener("blur", () => { mouse.active = false; });
   window.addEventListener("pointerdown", (e) => {
-    if (e.target.closest && e.target.closest("#welcome, #toast pre")) return;
+    if (e.target.closest && e.target.closest("#welcome, #toast pre, #letter-bar, #letter-overlay")) return;
     if (calib && calib.done) { calib = null; showToast(""); return; }
     if (calib) { calibClick(e.clientX, e.clientY); return; }
     setMouse(e.clientX, e.clientY);
