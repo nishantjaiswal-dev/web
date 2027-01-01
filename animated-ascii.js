@@ -338,7 +338,6 @@
       // Exact pixel colour from the sampled photo with uniform brightness boost
       // to compensate for the dark gaps between binary digits.
       const BRIGHTNESS = 2.35;
-      const BRIGHTNESS = 2.35;
       const r = clamp(Math.round(R * BRIGHTNESS), 0, 255);
       const g = clamp(Math.round(G * BRIGHTNESS), 0, 255);
       const b = clamp(Math.round(B * BRIGHTNESS), 0, 255);
